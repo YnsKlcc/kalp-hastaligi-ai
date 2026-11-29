@@ -304,6 +304,20 @@
     };
 
     function sonucGoster(kutu, sonuc) {
+        // Sunucu hata döndürdüyse (ör. gövdede "hata" anahtarı) yeşil "Sağlıklı"
+        // kartı yerine kırmızı hata mesajı göster.
+        if (!sonuc || sonuc.hata) {
+            kutu.hidden = false;
+            kutu.className = 'mt-6 rounded-2xl border border-red-200/80 bg-white p-5 shadow-lg shadow-red-200/40 sm:p-6';
+            const hataMesaji = document.createElement('p');
+            hataMesaji.className = 'flex items-start gap-2.5 text-[13px] font-medium leading-relaxed text-red-700';
+            hataMesaji.setAttribute('role', 'alert');
+            const hataMetni = document.createElement('span');
+            hataMetni.textContent = (sonuc && sonuc.hata) || 'Analiz tamamlanamadı. Lütfen tekrar deneyin.';
+            hataMesaji.append(ikonYarat('alert-triangle', 'mt-0.5 h-4 w-4 flex-none text-red-600'), hataMetni);
+            kutu.replaceChildren(hataMesaji); ikonlariYenile();
+            return;
+        }
         const teshis = sonuc['Teşhis Sonucu']; const risk = sonuc['Kalp Hastalığı Risk Oranı']; const stil = riskliMi(teshis) ? SONUC_STILI.riskli : SONUC_STILI.saglikli;
         kutu.hidden = false; kutu.className = stil.kart;
         const yarat = (etiket, sinif, metin) => { const dugum = document.createElement(etiket); if (sinif) dugum.className = sinif; if (metin !== undefined) dugum.textContent = metin; return dugum; };

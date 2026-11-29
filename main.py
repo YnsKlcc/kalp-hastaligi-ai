@@ -152,9 +152,9 @@ app.add_middleware(
 #     GET  /bilgi  /egitim        bilgi sayfaları
 #     GET  /model_metrikleri      toplu model başarım oranları
 #     POST /tahmin                analiz yapar, sonucu yalnızca isteği yapana döner
-#     POST /geribildirim          yalnızca yazar, veri döndürmez
 #
-#   KORUMALI (hasta adı ve klinik bulguları döndürür)
+#   KORUMALI (hasta adı ve klinik bulguları döndürür veya model verisini etkiler)
+#     POST /geribildirim          uzman görüşü yazar (yeniden eğitim verisi)
 #     GET  /gecmis                hasta kayıtları sayfası
 #     GET  /kayitlar              ^ sayfanın veri kaynağı
 #     GET  /istatistik            ^ sayfanın grafik verisi
@@ -171,10 +171,10 @@ app.add_middleware(
 #     ADMIN_KULLANICI=...
 #     ADMIN_SIFRE=...
 #
-# ADMIN_SIFRE tanımlı değilse sabit bir varsayılana DÜŞÜLMEZ; bunun yerine
-# her açılışta rastgele tek kullanımlık bir şifre üretilip günlüğe yazılır.
-# Böylece depoda hiçbir zaman gerçek bir şifre bulunmaz ve "varsayılan
-# şifreyi değiştirmeyi unutma" riski yapısal olarak ortadan kalkar.
+# ADMIN_SIFRE tanımlı değilse sabit bir varsayılana DÜŞÜLMEZ ve geçici şifre de
+# ÜRETİLMEZ (loga yazılacak bir şifre sızıntı riskidir); sunucu başlamayı
+# reddeder. Böylece depoda hiçbir zaman gerçek bir şifre bulunmaz ve şifresiz
+# veya tahmin edilebilir şifreli bir yönetici hesabı yapısal olarak imkânsızdır.
 #
 # GÜVENLİK UYARISI: HTTP Basic Auth kimlik bilgilerini yalnızca Base64 ile
 # kodlar, ŞİFRELEMEZ. Uygulama üretimde MUTLAKA HTTPS üzerinden sunulmalıdır;
@@ -190,13 +190,16 @@ ADMIN_KULLANICI = os.getenv("ADMIN_KULLANICI", "admin")
 ADMIN_SIFRE = os.getenv("ADMIN_SIFRE", "")
 
 if not ADMIN_SIFRE:
-    # secrets.token_urlsafe: kriptografik olarak güvenli rastgele şifre.
-    ADMIN_SIFRE = secrets.token_urlsafe(12)
-    logger.warning(
-        "ADMIN_SIFRE tanimli degil. Bu oturum icin gecici sifre uretildi: %s "
-        "(kullanici: %s). Sunucu her yeniden baslatildiginda DEGISIR. Kalici "
-        "hale getirmek icin .env dosyasina ADMIN_SIFRE=... yazin.",
-        ADMIN_SIFRE, ADMIN_KULLANICI,
+    # Şifre üretilip loga yazılmaz: günlük dosyaları paylaşılabilir/toplanabilir
+    # ve düz metin şifre orada kalıcı olarak sızardı. Bunun yerine güvenli
+    # biçimde başlangıç durdurulur; şifre değeri hiçbir yere yazdırılmaz.
+    logger.error(
+        "ADMIN_SIFRE tanimli degil. Guvenlik nedeniyle sunucu baslatilmadi. "
+        ".env dosyasina (veya ortam degiskenlerine) ADMIN_SIFRE=... ekleyin."
+    )
+    raise RuntimeError(
+        "ADMIN_SIFRE tanimli degil; sunucu baslatilamiyor. "
+        ".env dosyasina guclu bir ADMIN_SIFRE degeri ekleyin."
     )
 
 
@@ -542,7 +545,14 @@ def model_metrikleri_getir(request: Request):
     except Exception:
         # Ayrıntılı hata (yığın izi dahil) yalnızca sunucu günlüğüne yazılır.
         logger.exception("Model metrikleri hesaplanirken hata olustu")
-        return {"hata": "Model metrikleri şu anda hesaplanamıyor. Lütfen daha sonra tekrar deneyin."}
+        # HTTP 200 yerine 500: izleme araçları ve istemci kodu başarısızlığı
+        # durum kodundan anlayabilsin. "detail" apiIstek() için, "hata" ise
+        # eski istemciler için aynı mesajla birlikte döndürülür.
+        mesaj = "Model metrikleri şu anda hesaplanamıyor. Lütfen daha sonra tekrar deneyin."
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"hata": mesaj, "detail": mesaj},
+        )
 
 
 # --- 5. İŞLEM (ACTION) KÖPRÜLERİ ---
@@ -1018,18 +1028,23 @@ def tahmin_yap(request: Request, hasta: HastaVerisi):
         # Hasta verisi ve iç yapı bilgisi istemciye sızmasın diye
         # ayrıntı yalnızca sunucu günlüğüne yazılır.
         logger.exception("Tahmin sirasinda hata olustu")
-        return {"hata": "Analiz şu anda tamamlanamadı. Lütfen bulguları kontrol edip tekrar deneyin."}
+        # HTTP 200 yerine 500: arayüz hatayı "sağlıklı" sonucu gibi göstermesin.
+        mesaj = "Analiz şu anda tamamlanamadı. Lütfen bulguları kontrol edip tekrar deneyin."
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"hata": mesaj, "detail": mesaj},
+        )
 
 
-# HERKESE AÇIK: analiz sonucu ekranındaki "Doğru / Yanlış" düğmeleri herkese
-# açık sayfada (/) yer aldığı için bu uç da açıktır. Yalnızca YAZAR; hiçbir
-# hasta verisi döndürmez. Toplanan düzeltmeler /geribildirim_listesi
-# üzerinden okunur ve O uç korumalıdır.
+# KORUMALI: analiz sonucu ekranındaki "Doğru / Yanlış" düğmelerinden gelen
+# uzman görüşünü kaydeder. Model yeniden eğitim verisini etkilediği için yalnızca
+# yetkili personel (HTTP Basic Auth, yetki_dogrula) yazabilir; anonim istekler
+# 401 alır. Hasta verisi döndürmez, yalnızca yazar.
 #
 # Yazma yine SINIR_YAZMA (dakikada 5) ile sınırlıdır.
 @app.post("/geribildirim")
 @limiter.limit(SINIR_YAZMA)
-def geri_bildirim_kaydet(request: Request, veri: GeriBildirim):
+def geri_bildirim_kaydet(request: Request, veri: GeriBildirim, kullanici: str = Depends(yetki_dogrula)):
     simdiki_zaman = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     with veritabani() as conn:
