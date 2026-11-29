@@ -2,11 +2,14 @@
 
 Tüm SQL bu modülde toplanır. main.py'de tek bir cursor.execute çağrısı
 kalmaz; uç noktalar buradaki adlandırılmış fonksiyonları çağırır.
+
+Tüm okuma fonksiyonları SÖZLÜK (dict) döndürür; anahtarlar veritabanı sütun
+adlarıdır (tarih, ad, soyad, yas, cinsiyet, ..., yapay_zeka_teshisi,
+risk_orani, aciklama, id). Arayüz alanlara konumla değil adla erişir.
 """
 
 import logging
 import os
-import shutil
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -48,6 +51,10 @@ DB_SUTUNU = {
 }
 BULGU_SUTUNLARI = [DB_SUTUNU[ozellik] for ozellik in TUM_SUTUNLAR]
 
+# Sözlükteki model özelliği adı -> sütun adı eşlemesinin tersi. Kayıt
+# sözlüğünü modelin/analizin beklediği İngilizce anahtarlara çevirmek için.
+OZELLIK_ADI = {sutun: ozellik for ozellik, sutun in DB_SUTUNU.items()}
+
 
 @contextmanager
 def baglanti():
@@ -75,6 +82,11 @@ def baglanti():
 
 
 # --- Şema -------------------------------------------------------------------
+#
+# CREATE TABLE ifadeleri YALNIZCA tablo hiç yokken (yeni kurulum) çalışır ve
+# NOT NULL kısıtlarını içerir. Var olan bir veritabanına dokunmazlar; onun
+# şeması aşağıdaki _sema_guncelle() ile, kayıt kaybetmeden, ALTER TABLE ile
+# tamamlanır.
 
 HASTA_TABLOSU = """
     CREATE TABLE IF NOT EXISTS hasta_gecmisi (
@@ -111,84 +123,132 @@ GERIBILDIRIM_TABLOSU = """
     )
 """
 
+# Uygulamanın beklediği sütunlar (id hariç) ve türleri. Var olan bir
+# veritabanında bunlardan biri eksikse ALTER TABLE ADD COLUMN ile eklenir.
+BEKLENEN_SUTUNLAR = {
+    "hasta_gecmisi": {
+        "tarih": "TEXT", "ad": "TEXT", "soyad": "TEXT",
+        "yas": "REAL", "cinsiyet": "TEXT", "cp": "TEXT",
+        "tansiyon": "REAL", "kolesterol": "REAL", "fbs": "TEXT",
+        "restecg": "TEXT", "thalch": "REAL", "exang": "TEXT",
+        "oldpeak": "REAL", "slope": "TEXT", "ca": "REAL", "thal": "TEXT",
+        "yapay_zeka_teshisi": "TEXT", "risk_orani": "REAL", "aciklama": "TEXT",
+    },
+    "geribildirimler": {
+        "hasta_id": "INTEGER", "orijinal_teshis": "TEXT",
+        "doktor_karari": "TEXT", "tarih": "TEXT",
+    },
+}
+
 
 def hazirla() -> None:
-    """Şemayı oluşturur ve gerekiyorsa eski şemadan göç ettirir."""
+    """Şemayı oluşturur ve var olan veritabanını KAYIT KAYBETMEDEN günceller."""
     with baglanti() as conn:
-        imlec = conn.cursor()
-
         # WAL (Write-Ahead Logging): okuyucular yazıcıyı, yazıcı da okuyucuları
         # bloklamaz. Ayar veritabanı dosyasına kalıcı yazılır.
-        imlec.execute("PRAGMA journal_mode=WAL")
-        imlec.execute("PRAGMA foreign_keys=ON")
-        imlec.execute(HASTA_TABLOSU)
-        imlec.execute(GERIBILDIRIM_TABLOSU)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(HASTA_TABLOSU)
+        conn.execute(GERIBILDIRIM_TABLOSU)
 
-    _eski_semadan_goc_et()
+    _sema_guncelle()
 
 
-def _eski_semadan_goc_et() -> None:
-    """Kısıtsız eski tabloyu NOT NULL'lu yeni şemaya taşır.
+def _eksik_sutunlar(conn: sqlite3.Connection) -> dict[str, list[tuple[str, str]]]:
+    """Her tablo için beklenip de var olmayan (sütun, tür) çiftlerini bulur.
 
-    CREATE TABLE IF NOT EXISTS var olan bir tabloyu DEĞİŞTİRMEZ; bu yüzden
-    daha önce oluşturulmuş veritabanları kısıt olmadan kalırdı. Örneğin
-    yas sütunu NULL olan bir satır PDF üretimini int(None) ile 500'e
-    düşürüyordu.
+    Salt okunur bir denetimdir; hiçbir şeyi değiştirmez. Tablo adları bu
+    modüldeki sabitlerden gelir, kullanıcı girdisi değildir.
+    """
+    eksikler: dict[str, list[tuple[str, str]]] = {}
+    for tablo, beklenen in BEKLENEN_SUTUNLAR.items():
+        mevcut = {s["name"] for s in conn.execute(f"PRAGMA table_info({tablo})")}
+        eksik = [(ad, tur) for ad, tur in beklenen.items() if ad not in mevcut]
+        if eksik:
+            eksikler[tablo] = eksik
+    return eksikler
 
-    Göç yıkıcıdır, bu yüzden önce zaman damgalı bir yedek alınır. NULL
-    içeren satırlar taşınmaz; sayıları günlüğe yazılır (bu satırlar zaten
-    eksik bulgu içerdiği için klinik olarak da değerlendirilemez).
+
+def _yedek_al() -> str:
+    """Veritabanının zaman damgalı, tutarlı bir kopyasını alır.
+
+    Dosya kopyalamak yerine SQLite'ın kendi yedekleme arayüzü kullanılır:
+    WAL modunda bir .db dosyasını elle kopyalamak, henüz ana dosyaya
+    işlenmemiş yazımları içermeyen eksik bir kopya üretebilir.
+    """
+    yol = f"{DB_YOLU}.sema-yedegi-{datetime.now():%Y%m%d-%H%M%S}"
+    with closing(sqlite3.connect(DB_YOLU, timeout=DB_ZAMAN_ASIMI)) as kaynak, \
+            closing(sqlite3.connect(yol)) as hedef:
+        kaynak.backup(hedef)
+    return yol
+
+
+def _sema_guncelle() -> None:
+    """Var olan veritabanının şemasını eksik sütunları ekleyerek tamamlar.
+
+    YIKICI İŞLEM YAPMAZ: tablo silinmez, yeniden adlandırılmaz, satır
+    taşınmaz veya atlanmaz. Eski sürüm, kısıtsız tabloyu NOT NULL'lu yeni bir
+    tabloya kopyalayıp eskisini DROP ediyordu; bu yüzden NULL içeren satırlar
+    sessizce kayboluyor, kaynak muayenesi taşınmayan geri bildirimler siliniyordu.
+
+    Şimdi yalnızca eksik sütun varsa (ve yalnızca o durumda) önce yedek alınır,
+    sonra ALTER TABLE ... ADD COLUMN çalışır. SQLite, var olan bir sütuna sonradan
+    NOT NULL ekleyemez ve NOT NULL sütun eklemek için varsayılan değer ister;
+    bu yüzden eklenen sütunlar boş değer kabul eder. Sonuç olarak NOT NULL
+    güvencesi yalnızca yeni kurulan veritabanlarında vardır. Eski kayıtlardaki
+    boş değerler okuma katmanında (bkz. _satir_sozluge ve klinik.rapor) çökmeden
+    işlenir; yeni yazımları ise Pydantic şeması (klinik.ozellikler) doğrular.
     """
     with baglanti() as conn:
-        sutunlar = conn.execute("PRAGMA table_info(hasta_gecmisi)").fetchall()
-        if not sutunlar:
-            return
-        # notnull sütunu 0/1 döner. Hepsi 0 ise tablo eski şemadadır.
-        kisitli = any(s["notnull"] for s in sutunlar if s["name"] != "id")
-        if kisitli:
-            return
-        toplam = conn.execute("SELECT COUNT(*) AS n FROM hasta_gecmisi").fetchone()["n"]
+        eksikler = _eksik_sutunlar(conn)
 
-    yedek = f"{DB_YOLU}.goc-yedegi-{datetime.now():%Y%m%d-%H%M%S}"
-    shutil.copy2(DB_YOLU, yedek)
-    logger.warning("Eski sema saptandi. Yedek alindi: %s", yedek)
+    if not eksikler:
+        return
 
-    zorunlu = ["tarih", "ad", "soyad", *BULGU_SUTUNLARI,
-               "yapay_zeka_teshisi", "risk_orani", "aciklama"]
-    kosul = " AND ".join(f"{s} IS NOT NULL" for s in zorunlu)
-    alanlar = ", ".join(["id", *zorunlu])
-
-    # risk_orani eskiden "%73.20" biçiminde METİN olarak tutuluyordu; ekranda
-    # "%73.20", rapor metninde "%73" görünmesinin sebebi buydu. Artık sayı
-    # olarak saklanır ve biçimlendirme yalnızca gösterim anında yapılır.
-    secim = ", ".join(
-        "CAST(REPLACE(REPLACE(risk_orani, '%', ''), ',', '.') AS REAL)"
-        if s == "risk_orani" else s
-        for s in ["id", *zorunlu]
-    )
+    yedek = _yedek_al()
+    logger.warning("Eski sema saptandi, eksik sutunlar eklenecek. Yedek alindi: %s", yedek)
 
     with baglanti() as conn:
-        imlec = conn.cursor()
-        imlec.execute("PRAGMA foreign_keys=OFF")
-        imlec.execute(HASTA_TABLOSU.replace("hasta_gecmisi", "hasta_gecmisi_yeni"))
-        imlec.execute(
-            f"INSERT INTO hasta_gecmisi_yeni ({alanlar}) "
-            f"SELECT {secim} FROM hasta_gecmisi WHERE {kosul}"
-        )
-        tasinan = imlec.rowcount
-        imlec.execute("DROP TABLE hasta_gecmisi")
-        imlec.execute("ALTER TABLE hasta_gecmisi_yeni RENAME TO hasta_gecmisi")
-        # Öksüz geri bildirimler: kaynak muayenesi taşınmayan satırlar.
-        imlec.execute(
-            "DELETE FROM geribildirimler WHERE hasta_id NOT IN (SELECT id FROM hasta_gecmisi)"
-        )
-        oksuz = imlec.rowcount
+        for tablo, sutunlar in eksikler.items():
+            for ad, tur in sutunlar:
+                # Sütun/tür adları BEKLENEN_SUTUNLAR sabitinden gelir.
+                conn.execute(f"ALTER TABLE {tablo} ADD COLUMN {ad} {tur}")
+                logger.warning("Sutun eklendi: %s.%s (%s)", tablo, ad, tur)
 
-    logger.warning(
-        "Goc tamamlandi. %s kayittan %s tasindi, %s eksik veri nedeniyle atlandi, "
-        "%s oksuz geri bildirim silindi.",
-        toplam, tasinan, toplam - tasinan, oksuz,
-    )
+
+# --- Okuma yardımcıları ------------------------------------------------------
+
+
+def _risk_sayisi(ham: object) -> float | None:
+    """risk_orani sütununu SAYIYA çevirir; çözülemezse None.
+
+    Eski kayıtlarda değer "%73.20" biçiminde METİN olarak durur (eski
+    sürüm yüzde işaretiyle birlikte saklıyordu); yeni kayıtlar sayıdır.
+    Dönüşüm tek yerde, okuma sırasında yapılır; böylece veritabanındaki
+    eski satırlara dokunmaya gerek kalmaz ve arayüz her zaman sayı alır.
+    """
+    if ham is None:
+        return None
+    if isinstance(ham, (int, float)):
+        return float(ham)
+    try:
+        return float(str(ham).replace("%", "").replace(",", ".").strip())
+    except ValueError:
+        return None
+
+
+def _satir_sozluge(satir: sqlite3.Row) -> dict:
+    """Bir hasta_gecmisi satırını sözlüğe çevirir ve risk_orani'nı sayıya normalleştirir."""
+    kayit = dict(satir)
+    kayit["risk_orani"] = _risk_sayisi(kayit.get("risk_orani"))
+    return kayit
+
+
+def kayit_bulgulari(kayit: dict) -> dict:
+    """Kayıt sözlüğünden model/analiz için İngilizce anahtarlı bulgu sözlüğü çıkarır.
+
+    {"yas": 60, "cinsiyet": "Male", ...} -> {"age": 60, "sex": "Male", ...}
+    """
+    return {ozellik: kayit.get(sutun) for ozellik, sutun in DB_SUTUNU.items()}
 
 
 # --- Yazma ------------------------------------------------------------------
@@ -240,7 +300,7 @@ def muayene_getir(hasta_id: int) -> dict | None:
         satir = conn.execute(
             "SELECT * FROM hasta_gecmisi WHERE id = ?", (hasta_id,)
         ).fetchone()
-    return dict(satir) if satir else None
+    return _satir_sozluge(satir) if satir else None
 
 
 def muayene_sayfasi(sayfa: int) -> dict:
@@ -254,7 +314,7 @@ def muayene_sayfasi(sayfa: int) -> dict:
         ).fetchall()
 
     return {
-        "son_muayeneler": [dict(s) for s in satirlar],
+        "son_muayeneler": [_satir_sozluge(s) for s in satirlar],
         "toplam_sayfa": max(1, (toplam + SAYFA_BOYUTU - 1) // SAYFA_BOYUTU),
         "aktif_sayfa": sayfa,
     }
@@ -268,6 +328,9 @@ def istatistikler() -> dict:
             "FROM hasta_gecmisi GROUP BY yapay_zeka_teshisi"
         ).fetchall()
 
+        # WHERE yas IS NOT NULL: eski kayıtlarda yaş boş olabilir (bu kayıtlar
+        # artık silinmiyor). Boş yaş CASE'in ELSE koluna düşüp "55 Yaş Üstü"
+        # sayılmasın diye gruplamadan dışlanır.
         yas = conn.execute("""
             SELECT
                 CASE
@@ -278,6 +341,7 @@ def istatistikler() -> dict:
                 SUM(CASE WHEN yapay_zeka_teshisi LIKE '%Riskli%'  THEN 1 ELSE 0 END) AS riskli,
                 SUM(CASE WHEN yapay_zeka_teshisi LIKE '%Sağlıklı%' THEN 1 ELSE 0 END) AS saglikli
             FROM hasta_gecmisi
+            WHERE yas IS NOT NULL
             GROUP BY grup
         """).fetchall()
 
@@ -288,12 +352,17 @@ def istatistikler() -> dict:
 
 
 def geribildirim_listesi() -> list[dict]:
+    """Geri bildirimleri hasta adıyla birlikte döndürür (en yeni önce).
+
+    LEFT JOIN: kaynak muayenesi bulunamayan (öksüz) geri bildirimler listeden
+    kaybolmaz; ad/soyad None gelir ve arayüz bunu "BİLİNMİYOR" olarak gösterir.
+    """
     with baglanti() as conn:
         satirlar = conn.execute("""
-            SELECT g.tarih, h.ad, h.soyad,
+            SELECT g.tarih, g.hasta_id, h.ad, h.soyad,
                    g.orijinal_teshis, g.doktor_karari
             FROM geribildirimler g
-            JOIN hasta_gecmisi h ON g.hasta_id = h.id
+            LEFT JOIN hasta_gecmisi h ON g.hasta_id = h.id
             ORDER BY g.id DESC
         """).fetchall()
     return [dict(s) for s in satirlar]
